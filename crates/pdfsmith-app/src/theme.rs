@@ -148,7 +148,8 @@ pub const ICON: f32 = 17.0;
 
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    if let Some(data) = system_font(&["segoeui.ttf", "arial.ttf", "tahoma.ttf"]) {
+    // У оболочки (Android) свои шрифты; имена файлов ниже — Windows.
+    if let Some(data) = crate::platform::host_font().or_else(|| system_font(&["segoeui.ttf", "arial.ttf", "tahoma.ttf"])) {
         fonts.font_data.insert("ui".into(), FontData::from_owned(data).into());
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ui".into());
     }

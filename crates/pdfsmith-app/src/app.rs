@@ -16,8 +16,10 @@ use pdfsmith_pdfium::Rgba;
 
 use crate::convert_ui::{has_ext, ConvertDialog, ConvertMode, IMAGE_EXTS};
 use crate::default_app::DefaultApp;
+use crate::dialogs::{Dialogs, Kind, Request};
 use crate::home::{self, HomeAction};
 use crate::office;
+use crate::platform::{self, HostEvent};
 use crate::print::PrintError;
 use crate::print_ui::{DocInfo, PrintDialog, PrintRequest};
 use crate::render_thread::{
@@ -440,8 +442,26 @@ mod tests {
     }
 }
 
+/// Зачем открыт системный диалог файлов: ответ приходит позже (см. `dialogs`).
+pub(crate) enum Pick {
+    Open,
+    Save,
+    SignOut(Box<SignChoice>),
+    Export { mode: ConvertMode, src: PathBuf },
+    ExportPng { page: usize, rotation: u8 },
+    InsertPdf { at: usize },
+    InsertImages { at: usize },
+    ConvertInputs,
+    /// `run` — после выбора сразу запустить конвертацию.
+    ConvertOutput { run: bool },
+}
+
 pub struct ViewerApp {
+    ctx: egui::Context,
     handle: RenderHandle,
+    dialogs: Dialogs<Pick>,
+    /// Экранная клавиатура показана (только с оболочкой, см. `platform`).
+    keyboard_shown: bool,
     path: Option<PathBuf>,
     page_sizes: Vec<(f32, f32)>,
     layout: Layout,
@@ -527,6 +547,7 @@ impl ViewerApp {
         let dll_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
         let mut app = Self::with_context(cc.egui_ctx.clone(), dll_dir, path);
         // Боевые настройки, сеть и реестр — только в настоящем окне, не в тестах.
+        platform::set_waker(cc.egui_ctx.clone());
         app.store = SettingsStore::load_default();
         theme::set_choice(&cc.egui_ctx, app.store.data.theme);
         app.upd = UpdateUi::new(&cc.egui_ctx, &app.store);
@@ -537,14 +558,17 @@ impl ViewerApp {
 
     /// Создание без eframe (тесты): контекст egui и папка с `pdfium.dll`.
     pub fn with_context(ctx: egui::Context, dll_dir: Option<PathBuf>, path: Option<PathBuf>) -> Self {
-        let handle = spawn(ctx, dll_dir);
+        let handle = spawn(ctx.clone(), dll_dir);
         let path = path.map(|p| std::path::absolute(&p).unwrap_or(p));
         if let Some(p) = &path {
             let job = if office::app_for(p).is_some() { Job::Convert(ConvertOp::OpenOffice { src: p.clone() }) } else { Job::Open(p.clone()) };
             let _ = handle.job_tx.send(job);
         }
         ViewerApp {
+            ctx,
             handle,
+            dialogs: Dialogs::default(),
+            keyboard_shown: false,
             path: None,
             page_sizes: Vec::new(),
             layout: Layout::default(),
@@ -647,20 +671,104 @@ impl ViewerApp {
         }
     }
 
+    /// Системный диалог с меткой `pick`; ответ придёт в `on_picked`.
+    fn ask(&mut self, pick: Pick, req: Request) {
+        self.dialogs.request(pick, req);
+        self.ctx.request_repaint();
+    }
+
     fn open_dialog(&mut self) {
-        let mut all = vec!["pdf"];
-        all.extend_from_slice(office::OFFICE_EXTS);
-        let mut d = rfd::FileDialog::new()
-            .add_filter("PDF и документы Office", &all)
-            .add_filter("PDF", &["pdf"])
-            .add_filter("Word", office::WORD_EXTS)
-            .add_filter("Excel", office::EXCEL_EXTS)
-            .add_filter("PowerPoint", office::POWERPOINT_EXTS);
-        if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
-            d = d.set_directory(dir);
+        let mut req = Request::new(Kind::OpenFile);
+        // Документы Office открываются через установленный MS Office — только на Windows.
+        if cfg!(windows) {
+            let mut all = vec!["pdf"];
+            all.extend_from_slice(office::OFFICE_EXTS);
+            req = req
+                .filter("PDF и документы Office", &all)
+                .filter("PDF", &["pdf"])
+                .filter("Word", office::WORD_EXTS)
+                .filter("Excel", office::EXCEL_EXTS)
+                .filter("PowerPoint", office::POWERPOINT_EXTS);
+        } else {
+            req = req.filter("PDF", &["pdf"]);
         }
-        if let Some(p) = d.pick_file() {
-            self.open_path(p);
+        let req = req.beside(self.path.as_deref());
+        self.ask(Pick::Open, req);
+    }
+
+    /// Ответ системного диалога: `paths` не пуст.
+    fn on_picked(&mut self, pick: Pick, paths: Vec<PathBuf>) {
+        let Some(first) = paths.first().cloned() else { return };
+        match pick {
+            Pick::Open => self.open_path(first),
+            Pick::Save => self.save_to(first),
+            Pick::SignOut(choice) => self.sign_to(*choice, first),
+            Pick::Export { mode, src } => self.export_run(mode, src, first),
+            Pick::ExportPng { page, rotation } => {
+                self.set_status("Экспорт…", false);
+                let _ = self.handle.job_tx.send(Job::ExportPng { path: first, page, rotation });
+            }
+            Pick::InsertPdf { at } => self.edit(EditOp::InsertPdf { path: first, at }),
+            Pick::InsertImages { at } => self.edit(EditOp::InsertImages { paths, at }),
+            Pick::ConvertInputs => self.convert.set_inputs(paths),
+            Pick::ConvertOutput { run } => {
+                self.convert.output = Some(first);
+                if run {
+                    if let Some(op) = self.convert.op() {
+                        self.start_convert(op);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Диалог выбора файлов для вставки в документ (из меню страницы).
+    fn ask_insert(&mut self, pick: Pick) {
+        let req = match pick {
+            Pick::InsertPdf { .. } => Request::new(Kind::OpenFile).filter("PDF", &["pdf"]),
+            _ => Request::new(Kind::OpenFiles)
+                .filter("Изображения", &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp"]),
+        };
+        self.ask(pick, req);
+    }
+
+    /// События оболочки (Android) и ответы системных диалогов.
+    fn poll_host(&mut self, ctx: &egui::Context) {
+        for ev in platform::take_events() {
+            match ev {
+                HostEvent::Picked { id, paths } => self.dialogs.resolve(id, paths),
+                HostEvent::Open(p) => self.open_path(p),
+                HostEvent::Notice { text, error } => self.set_status(text, error),
+                HostEvent::Back => self.back(ctx),
+            }
+        }
+        while let Some((pick, paths)) = self.dialogs.poll() {
+            self.on_picked(pick, paths);
+        }
+    }
+
+    /// Системная «Назад»: закрыть верхнее окно, сбросить инструмент, иначе —
+    /// выйти (несохранённое сначала спросит).
+    fn back(&mut self, ctx: &egui::Context) {
+        if self.text_edit.is_some() {
+            self.commit_text_edit();
+        } else if self.note_dialog.is_some() {
+            self.note_dialog = None;
+        } else if self.show_help {
+            self.show_help = false;
+        } else if self.convert.open {
+            self.convert.open = false;
+        } else if self.show_settings {
+            self.show_settings = false;
+        } else if self.close_dialog {
+            self.close_dialog = false;
+        } else if self.tool != Tool::Hand {
+            self.tool = Tool::Hand;
+            self.drag = None;
+        } else if self.dirty {
+            self.close_dialog = true;
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -680,7 +788,7 @@ impl ViewerApp {
             HomeAction::Forget(p) => self.store.update(|s| s.forget_recent(&p)),
             HomeAction::Convert(m) => {
                 self.convert.open_with(m, Vec::new());
-                self.convert.pick_inputs();
+                self.convert.pick_inputs(&mut self.dialogs);
             }
         }
     }
@@ -737,24 +845,21 @@ impl ViewerApp {
         }
         // Незакрытый редактор текста — сначала применить (задания идут по порядку).
         self.commit_text_edit();
-        let target = if save_as || self.path.is_none() || self.untitled.is_some() {
-            let mut d = rfd::FileDialog::new().add_filter("PDF", &["pdf"]);
-            if let Some(p) = self.untitled.as_ref().or(self.path.as_ref()) {
-                if let Some(name) = p.file_name() {
-                    d = d.set_file_name(name.to_string_lossy());
-                }
-                if let Some(dir) = p.parent() {
-                    d = d.set_directory(dir);
-                }
+        if save_as || self.path.is_none() || self.untitled.is_some() {
+            let suggested = self.untitled.as_deref().or(self.path.as_deref());
+            let mut req = Request::new(Kind::SaveFile).filter("PDF", &["pdf"]).beside(suggested);
+            if let Some(name) = suggested.and_then(|p| p.file_name()) {
+                req = req.file_name(name.to_string_lossy());
             }
-            d.save_file()
-        } else {
-            self.path.clone()
-        };
-        if let Some(p) = target {
-            self.set_status("Сохранение…", false);
-            let _ = self.handle.job_tx.send(Job::Save(p));
+            self.ask(Pick::Save, req);
+        } else if let Some(p) = self.path.clone() {
+            self.save_to(p);
         }
+    }
+
+    fn save_to(&mut self, path: PathBuf) {
+        self.set_status("Сохранение…", false);
+        let _ = self.handle.job_tx.send(Job::Save(path));
     }
 
     fn title(&self) -> String {
@@ -857,6 +962,7 @@ impl ViewerApp {
                     self.thumbs.insert((page, rotation), tex);
                 }
                 Event::Saved(path) => {
+                    files_written();
                     self.store.update(|s| s.touch_recent(&path));
                     self.untitled = None;
                     self.dirty = false;
@@ -907,6 +1013,7 @@ impl ViewerApp {
                     }
                 }
                 Event::Done(msg) => {
+                    files_written();
                     self.progress = None;
                     self.set_status(msg, false);
                 }
@@ -1367,13 +1474,15 @@ impl ViewerApp {
 
     /// Спрашивает, куда сохранить подписанную копию, и отдаёт задание.
     fn start_sign(&mut self, c: SignChoice) {
-        let mut d = rfd::FileDialog::new().add_filter("PDF", &["pdf"]);
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "документ".into());
-        d = d.set_file_name(format!("{stem}_подписан.pdf"));
-        if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
-            d = d.set_directory(dir);
-        }
-        let Some(out) = d.save_file() else { return };
+        let req = Request::new(Kind::SaveFile)
+            .filter("PDF", &["pdf"])
+            .file_name(format!("{stem}_подписан.pdf"))
+            .beside(self.path.as_deref());
+        self.ask(Pick::SignOut(Box::new(c)), req);
+    }
+
+    fn sign_to(&mut self, c: SignChoice, out: PathBuf) {
         let thumb = hex(&c.cert.thumbprint);
         if self.store.data.last_cert.as_deref() != Some(thumb.as_str()) {
             self.store.data.last_cert = Some(thumb);
@@ -1398,11 +1507,11 @@ impl ViewerApp {
             ConvertMode::PdfToExcel => ("Книга Excel", "xlsx"),
             _ => ("Презентация PowerPoint", "pptx"),
         };
-        let mut d = rfd::FileDialog::new().add_filter(name, &[ext]).set_file_name(format!("{stem}.{ext}"));
-        if let Some(dir) = src.parent() {
-            d = d.set_directory(dir);
-        }
-        let Some(out) = d.save_file() else { return };
+        let req = Request::new(Kind::SaveFile).filter(name, &[ext]).file_name(format!("{stem}.{ext}")).beside(Some(&src));
+        self.ask(Pick::Export { mode, src }, req);
+    }
+
+    fn export_run(&mut self, mode: ConvertMode, src: PathBuf, out: PathBuf) {
         let op = match mode {
             ConvertMode::PdfToWord => ConvertOp::PdfToWord { src, out },
             ConvertMode::PdfToExcel => ConvertOp::PdfToExcel { src, out },
@@ -1414,14 +1523,10 @@ impl ViewerApp {
 
     fn export_png(&mut self) {
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or("page".into());
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("PNG", &["png"])
-            .set_file_name(format!("{stem}_стр{}.png", self.current_page + 1))
-            .save_file()
-        {
-            self.set_status("Экспорт…", false);
-            let _ = self.handle.job_tx.send(Job::ExportPng { path, page: self.current_page, rotation: self.rotation });
-        }
+        let req = Request::new(Kind::SaveFile)
+            .filter("PNG", &["png"])
+            .file_name(format!("{stem}_стр{}.png", self.current_page + 1));
+        self.ask(Pick::ExportPng { page: self.current_page, rotation: self.rotation }, req);
     }
 
     fn start_search(&mut self) {
@@ -1812,12 +1917,16 @@ impl ViewerApp {
         }
         if let Some(page) = self.menu_page {
             let mut ops = Vec::new();
-            response.context_menu(|ui| self.page_menu(ui, page, &mut ops));
+            let mut picks = Vec::new();
+            response.context_menu(|ui| self.page_menu(ui, page, &mut ops, &mut picks));
             if !response.context_menu_opened() {
                 self.menu_page = None;
             }
             for op in ops {
                 self.edit(op);
+            }
+            for pick in picks {
+                self.ask_insert(pick);
             }
         }
 
@@ -2027,7 +2136,7 @@ impl ViewerApp {
         }
     }
 
-    fn page_menu(&self, ui: &mut egui::Ui, page: usize, ops: &mut Vec<EditOp>) {
+    fn page_menu(&self, ui: &mut egui::Ui, page: usize, ops: &mut Vec<EditOp>, picks: &mut Vec<Pick>) {
         ui.set_min_width(220.0);
         ui.label(egui::RichText::new(format!("Страница {}", page + 1)).color(theme::muted()).small());
         if ui.button(format!("{}  Повернуть по часовой", ph::ARROW_CLOCKWISE)).clicked() {
@@ -2044,19 +2153,11 @@ impl ViewerApp {
             ui.close_menu();
         }
         if ui.button(format!("{}  Вставить PDF после…", ph::FILES)).clicked() {
-            if let Some(p) = pick_pdf() {
-                ops.push(EditOp::InsertPdf { path: p, at: page + 1 });
-            }
+            picks.push(Pick::InsertPdf { at: page + 1 });
             ui.close_menu();
         }
         if ui.button(format!("{}  Вставить изображения после…", ph::IMAGE)).clicked() {
-            let paths = rfd::FileDialog::new()
-                .add_filter("Изображения", &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp"])
-                .pick_files()
-                .unwrap_or_default();
-            if !paths.is_empty() {
-                ops.push(EditOp::InsertImages { paths, at: page + 1 });
-            }
+            picks.push(Pick::InsertImages { at: page + 1 });
             ui.close_menu();
         }
         ui.separator();
@@ -2642,6 +2743,7 @@ impl ViewerApp {
         let total = y + 8.0;
         let mut goto: Option<usize> = None;
         let mut ops: Vec<EditOp> = Vec::new();
+        let mut picks: Vec<Pick> = Vec::new();
         let mut want_thumbs: Vec<usize> = Vec::new();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
             ui.set_height(total);
@@ -2683,7 +2785,7 @@ impl ViewerApp {
                 if resp.clicked() {
                     goto = Some(i);
                 }
-                resp.context_menu(|ui| self.page_menu(ui, i, &mut ops));
+                resp.context_menu(|ui| self.page_menu(ui, i, &mut ops, &mut picks));
             }
             if scroll_sidebar && self.current_page < n {
                 ui.scroll_to_rect(card(self.current_page), None);
@@ -2694,6 +2796,9 @@ impl ViewerApp {
         }
         for op in ops {
             self.edit(op);
+        }
+        for pick in picks {
+            self.ask_insert(pick);
         }
         if self.view_pending {
             want_thumbs.clear();
@@ -2844,10 +2949,14 @@ impl ViewerApp {
     }
 
     fn convert_window(&mut self, ctx: &egui::Context) {
-        if let Some(op) = self.convert.ui(ctx, self.progress.as_ref()) {
-            self.progress = Some(("Запуск…".into(), 0.0));
-            let _ = self.handle.job_tx.send(Job::Convert(op));
+        if let Some(op) = self.convert.ui(ctx, self.progress.as_ref(), &mut self.dialogs) {
+            self.start_convert(op);
         }
+    }
+
+    fn start_convert(&mut self, op: ConvertOp) {
+        self.progress = Some(("Запуск…".into(), 0.0));
+        let _ = self.handle.job_tx.send(Job::Convert(op));
     }
 
     fn note_window(&mut self, ctx: &egui::Context) {
@@ -3103,6 +3212,11 @@ impl eframe::App for ViewerApp {
         self.frame(ctx);
     }
 
+    /// Текст с экранной клавиатуры приходит от оболочки, а не от окна.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        raw_input.events.extend(platform::take_input());
+    }
+
     fn on_exit(&mut self) {
         self.remember_page();
         let others = pdfsmith_update::apply::other_instances_running();
@@ -3125,6 +3239,7 @@ impl ViewerApp {
     /// Один кадр UI (вынесен из `eframe::App`, чтобы гонять без окна в тестах).
     pub fn frame(&mut self, ctx: &egui::Context) {
         theme::sync(ctx);
+        self.poll_host(ctx);
         self.poll_events(ctx);
         self.upd.poll(&mut self.store);
         self.def_app.poll();
@@ -3191,6 +3306,23 @@ impl ViewerApp {
         self.tool_hint(ctx);
         self.toast(ctx);
         self.drop_overlay(ctx);
+
+        // Экранную клавиатуру показывает оболочка — пока есть поле с вводом.
+        if let Some(host) = platform::host() {
+            let want = ctx.wants_keyboard_input();
+            if want != self.keyboard_shown {
+                self.keyboard_shown = want;
+                host.set_keyboard(want);
+            }
+        }
+    }
+}
+
+/// Приложение дописало файл: оболочка (Android) переносит его туда, куда его
+/// выбрал пользователь. На ПК файл уже на месте.
+fn files_written() {
+    if let Some(host) = platform::host() {
+        host.files_written();
     }
 }
 
@@ -3228,8 +3360,4 @@ fn snippet_job(snippet: &str, query: &str, width: f32, active: bool) -> egui::te
     }
     job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 2, break_anywhere: false, overflow_character: Some('…') };
     job
-}
-
-fn pick_pdf() -> Option<PathBuf> {
-    rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file()
 }

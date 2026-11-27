@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{self, RichText, Stroke, Vec2};
 use egui_phosphor::regular as ph;
 
+use crate::app::Pick;
+use crate::dialogs::{Dialogs, Kind, Request};
 use crate::office::{self, OfficeApp, OFFICE_EXTS};
 use crate::render_thread::{ConvertOp, ImageFormat};
 use crate::theme;
@@ -221,62 +223,46 @@ impl ConvertDialog {
         true
     }
 
-    /// Системный диалог выбора входных файлов.
-    pub fn pick_inputs(&mut self) {
+    /// Системный диалог выбора входных файлов; ответ — в `set_inputs`.
+    pub fn pick_inputs(&mut self, dialogs: &mut Dialogs<Pick>) {
         let (name, exts) = self.mode.input_filter();
-        let d = rfd::FileDialog::new().add_filter(name, exts);
+        let kind = if self.mode.multi_input() { Kind::OpenFiles } else { Kind::OpenFile };
+        dialogs.request(Pick::ConvertInputs, Request::new(kind).filter(name, exts));
+    }
+
+    /// Файлы, выбранные в системном диалоге.
+    pub fn set_inputs(&mut self, paths: Vec<PathBuf>) {
         if self.mode.multi_input() {
-            if let Some(p) = d.pick_files() {
-                self.add_dropped(p);
-            }
-        } else if let Some(p) = d.pick_file() {
-            self.inputs = vec![p];
+            self.add_dropped(paths);
+        } else {
+            self.inputs = paths.into_iter().take(1).collect();
         }
     }
 
-    fn choose_output(&mut self) -> bool {
-        let mut d = rfd::FileDialog::new();
+    /// Системный диалог «куда сохранить»; ответ кладётся в `output`.
+    /// `run` — после выбора сразу запустить конвертацию.
+    fn ask_output(&self, dialogs: &mut Dialogs<Pick>, run: bool) {
+        let kind = if self.output_is_dir() { Kind::Folder } else { Kind::SaveFile };
+        let mut req = Request::new(kind);
         if let Some(first) = self.inputs.first() {
-            if let Some(dir) = first.parent() {
-                d = d.set_directory(dir);
-            }
             let stem = first
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or("out".into());
-            d = match self.mode {
-                ConvertMode::PdfToText => d
-                    .add_filter("Текст", &["txt"])
-                    .set_file_name(format!("{stem}.txt")),
-                ConvertMode::Merge => d
-                    .add_filter("PDF", &["pdf"])
-                    .set_file_name("объединённый.pdf".to_string()),
-                ConvertMode::PdfToWord => d
-                    .add_filter("Документ Word", &["docx"])
-                    .set_file_name(format!("{stem}.docx")),
-                ConvertMode::PdfToExcel => d
-                    .add_filter("Книга Excel", &["xlsx"])
-                    .set_file_name(format!("{stem}.xlsx")),
-                ConvertMode::PdfToPowerPoint => d
-                    .add_filter("Презентация PowerPoint", &["pptx"])
-                    .set_file_name(format!("{stem}.pptx")),
-                _ => d
-                    .add_filter("PDF", &["pdf"])
-                    .set_file_name(format!("{stem}.pdf")),
+            let (name, ext, file) = match self.mode {
+                ConvertMode::PdfToText => ("Текст", "txt", format!("{stem}.txt")),
+                ConvertMode::Merge => ("PDF", "pdf", "объединённый.pdf".to_string()),
+                ConvertMode::PdfToWord => ("Документ Word", "docx", format!("{stem}.docx")),
+                ConvertMode::PdfToExcel => ("Книга Excel", "xlsx", format!("{stem}.xlsx")),
+                ConvertMode::PdfToPowerPoint => ("Презентация PowerPoint", "pptx", format!("{stem}.pptx")),
+                _ => ("PDF", "pdf", format!("{stem}.pdf")),
             };
+            req = req.filter(name, &[ext]).file_name(file).beside(Some(first));
         }
-        let out = if self.output_is_dir() {
-            d.pick_folder()
-        } else {
-            d.save_file()
-        };
-        if out.is_some() {
-            self.output = out;
-        }
-        self.output.is_some()
+        dialogs.request(Pick::ConvertOutput { run }, req);
     }
 
-    fn op(&self) -> Option<ConvertOp> {
+    pub fn op(&self) -> Option<ConvertOp> {
         let out = self.output.clone()?;
         let src = self.inputs.first()?.clone();
         Some(match self.mode {
@@ -316,6 +302,7 @@ impl ConvertDialog {
         &mut self,
         ctx: &egui::Context,
         progress: Option<&(String, f32)>,
+        dialogs: &mut Dialogs<Pick>,
     ) -> Option<ConvertOp> {
         if !self.open {
             return None;
@@ -341,7 +328,7 @@ impl ConvertDialog {
                     ui.add_space(10.0);
                     ui.vertical(|ui| {
                         ui.set_width(400.0);
-                        run = self.details(ui, progress);
+                        run = self.details(ui, progress, dialogs);
                     });
                 });
             });
@@ -349,7 +336,9 @@ impl ConvertDialog {
         if !run {
             return None;
         }
-        if self.output.is_none() && !self.choose_output() {
+        if self.output.is_none() {
+            // Куда сохранять, ещё не выбрано: спросить и запустить по ответу.
+            self.ask_output(dialogs, true);
             return None;
         }
         self.op()
@@ -415,7 +404,7 @@ impl ConvertDialog {
     }
 
     /// Правая часть окна; `true` — нажали «Запустить».
-    fn details(&mut self, ui: &mut egui::Ui, progress: Option<&(String, f32)>) -> bool {
+    fn details(&mut self, ui: &mut egui::Ui, progress: Option<&(String, f32)>, dialogs: &mut Dialogs<Pick>) -> bool {
         ui.label(RichText::new(self.mode.label()).size(16.0).strong());
         ui.label(RichText::new(self.mode.description()).color(theme::muted()));
         let missing = self.missing_office();
@@ -463,7 +452,7 @@ impl ConvertDialog {
                     .small_button(format!("{}  {label}", ph::FOLDER_OPEN))
                     .clicked()
                 {
-                    self.pick_inputs();
+                    self.pick_inputs(dialogs);
                 }
             });
         });
@@ -618,7 +607,7 @@ impl ConvertDialog {
                     )
                     .clicked()
                 {
-                    self.choose_output();
+                    self.ask_output(dialogs, false);
                 }
             });
         });

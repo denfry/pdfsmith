@@ -5,6 +5,11 @@ version.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+# Общая часть — библиотека: её же собирает оболочка Android (`pdfsmith-android`).
+[lib]
+name = "pdfsmith_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "pdfsmith"
 path = "src/main.rs"
@@ -20,11 +25,14 @@ pollster = "0.4"
 # eframe подключает wgpu без DX12 — включаем явно (единственный путь к WARP на ПК без видеодрайвера).
 wgpu = { version = "23.0.1", default-features = false, features = ["dx12", "wgsl"] }
 env_logger = "0.11.10"
-rfd = { version = "0.17.2", default-features = false }
 image = { version = "0.25.6", default-features = false, features = ["png", "jpeg", "bmp", "gif", "tiff", "webp"] }
 egui-phosphor = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Системные диалоги: на Android их показывает оболочка (см. `dialogs.rs`).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = { version = "0.17.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

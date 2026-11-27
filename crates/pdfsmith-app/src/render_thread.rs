@@ -212,7 +212,9 @@ fn cache_root() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join("pdfsmith-test-cache");
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+    if let Some(dirs) = crate::platform::dirs() {
+        dirs.cache
+    } else if let Ok(local) = std::env::var("LOCALAPPDATA") {
         PathBuf::from(local).join("pdfsmith").join("cache")
     } else {
         std::env::temp_dir().join("pdfsmith-cache")
@@ -1187,6 +1189,9 @@ fn add_image_file(doc: &mut Document, path: &std::path::Path) -> Result<(), Stri
 
 /// Шрифт для текстовых PDF: Arial/Segoe UI из системы (нужна кириллица).
 fn load_font() -> Result<Vec<u8>, String> {
+    if let Some(font) = crate::platform::host_font() {
+        return Ok(font);
+    }
     let dir = std::env::var("WINDIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(r"C:\Windows"));
     for name in ["arial.ttf", "segoeui.ttf", "calibri.ttf", "tahoma.ttf"] {
         if let Ok(b) = std::fs::read(dir.join("Fonts").join(name)) {

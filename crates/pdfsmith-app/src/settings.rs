@@ -108,7 +108,9 @@ pub struct SettingsStore {
 
 impl SettingsStore {
     pub fn load_default() -> Self {
-        let path = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("PDFsmith").join("settings.json"));
+        let path = crate::platform::dirs()
+            .map(|d| d.config.join("settings.json"))
+            .or_else(|| std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("PDFsmith").join("settings.json")));
         let data = path.as_deref().map(Settings::load).unwrap_or_default();
         SettingsStore { data, path }
     }
