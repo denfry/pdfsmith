@@ -18,6 +18,7 @@ use pdfsmith_engine::disk_cache::{self, file_id, DiskCache, Tile};
 use pdfsmith_pdfium::{init, Document, Page, PdfRect, RenderOpts, RenderedImage, Rgba, TextChange};
 use pdfsmith_sign::{sign_pdf, store, CertInfo, SignError, SignField, SignInfo};
 
+use crate::image_sniff::{self, ImageKind};
 use crate::office;
 use crate::tables;
 use crate::print::{self, PrintError, PrintJob};
@@ -112,6 +113,10 @@ pub enum ConvertOp {
     OfficeToPdf { srcs: Vec<PathBuf>, out: PathBuf },
     /// Документ Office открыть в просмотрщике: конвертировать во временный PDF.
     OpenOffice { src: PathBuf },
+    /// Картинка под именем .pdf: открыть в просмотрщике через временный PDF.
+    OpenImage { src: PathBuf },
+    /// Та же картинка — в программе для картинок (копия с правильным расширением).
+    ShowImage { src: PathBuf, kind: ImageKind },
     PdfToWord { src: PathBuf, out: PathBuf },
     PdfToExcel { src: PathBuf, out: PathBuf },
     PdfToPowerPoint { src: PathBuf, out: PathBuf },
@@ -178,8 +183,10 @@ pub enum Event {
     PrintPreview { page: usize, annotations: bool, width: u32, height: u32, rgba: Vec<u8> },
     /// Печать закончилась: число отправленных листов или причина.
     PrintFinished(Result<usize, PrintError>),
-    /// Документ Office сконвертирован для просмотра: временный `pdf` из `source`.
+    /// Документ Office или картинка сконвертированы для просмотра: временный `pdf` из `source`.
     OfficeOpened { pdf: PathBuf, source: PathBuf },
+    /// Файл не открылся как PDF, а внутри картинка: UI предложит, что с ней сделать.
+    ImageNamedPdf { path: PathBuf, kind: ImageKind },
     TextObjects { gen: u32, page: usize, boxes: Vec<TextBox> },
 }
 
@@ -497,6 +504,11 @@ impl Worker {
                 self.emit(Event::Opened { path, page_sizes: sizes });
             }
             Err(e) => {
+                if let Some(kind) = image_sniff::sniff_file(&path) {
+                    log::warn!("не PDF, внутри {}: {}", kind.name(), path.display());
+                    self.emit(Event::ImageNamedPdf { path, kind });
+                    return;
+                }
                 log::error!("открытие провалилось: {e}");
                 self.emit(Event::Error(e.to_string()));
             }
@@ -1080,6 +1092,21 @@ impl Worker {
                     ctx.request_repaint();
                 });
             }
+            ConvertOp::OpenImage { src } => {
+                let pdf = opened_temp(&src, "pdf")?;
+                let mut doc = Document::new().map_err(|e| e.to_string())?;
+                add_image_file(&mut doc, &src)?;
+                doc.save_to(&pdf).map_err(|e| e.to_string())?;
+                self.emit(Event::OfficeOpened { pdf, source: src });
+            }
+            ConvertOp::ShowImage { src, kind } => {
+                // Под своим именем файл открылся бы программой для PDF (может, нами же):
+                // копия с расширением картинки уходит в программу, назначенную для неё.
+                let copy = opened_temp(&src, kind.ext())?;
+                std::fs::copy(&src, &copy).map_err(|e| e.to_string())?;
+                show_in_default_app(&copy)?;
+                self.emit(Event::Done(format!("{} открыт в программе для картинок", kind.name())));
+            }
             ConvertOp::PdfToWord { src, out } => {
                 self.office_job(move |progress| {
                     progress("Word распознаёт PDF…".into(), 0.3);
@@ -1175,7 +1202,13 @@ fn save_image(img: &RenderedImage, path: &std::path::Path, format: &ImageFormat)
 /// Добавляет файл-картинку страницей; DPI подбирается по размеру (скриншоты —
 /// 96, фото — 150/300), чтобы страница не выходила гигантской.
 fn add_image_file(doc: &mut Document, path: &std::path::Path) -> Result<(), String> {
-    let img = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?.to_rgba8();
+    // Формат — по содержимому, не по расширению: картинка может называться .pdf.
+    let img = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .decode()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .to_rgba8();
     let (w, h) = img.dimensions();
     let dpi = match w.max(h) {
         0..=1400 => 96.0,
@@ -1183,6 +1216,25 @@ fn add_image_file(doc: &mut Document, path: &std::path::Path) -> Result<(), Stri
         _ => 300.0,
     };
     doc.add_image_page(img.as_raw(), w, h, dpi).map_err(|e| e.to_string())
+}
+
+/// Временный файл для просмотра: `%TEMP%\PDFsmith\opened\<pid>-<имя>.<ext>`.
+fn opened_temp(src: &std::path::Path, ext: &str) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join("PDFsmith").join("opened");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or("документ".into());
+    Ok(dir.join(format!("{}-{stem}.{ext}", std::process::id())))
+}
+
+#[cfg(windows)]
+fn show_in_default_app(path: &std::path::Path) -> Result<(), String> {
+    // explorer.exe с путём к файлу открывает его назначенной программой.
+    std::process::Command::new("explorer.exe").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn show_in_default_app(path: &std::path::Path) -> Result<(), String> {
+    std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Шрифт для текстовых PDF: Arial/Segoe UI из системы (нужна кириллица).
@@ -1278,6 +1330,58 @@ mod tests {
             }
         }
         assert_eq!(got.len(), total, "тайлы потерялись после миниатюр: {}/{total}", got.len());
+    }
+
+    /// JPEG под именем .pdf: открытие сообщает о картинке, а не «файл повреждён»,
+    /// и «Открыть как PDF» даёт настоящий одностраничный PDF.
+    #[test]
+    fn jpeg_named_pdf_is_reported_and_opens_as_pdf() {
+        let _serial = pdfium_test_lock();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        if !root.join("pdfium.dll").exists() {
+            eprintln!("ПРОПУСК: нет pdfium.dll");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pdfsmith-jpeg-named-pdf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("скан канализации.pdf");
+        let mut jpeg = Vec::new();
+        image::RgbImage::from_pixel(300, 420, image::Rgb([200, 30, 30]))
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        std::fs::write(&src, &jpeg).unwrap();
+
+        let h = spawn(egui::Context::default(), Some(root));
+        let next = || h.event_rx.recv_timeout(std::time::Duration::from_secs(15)).expect("нет события");
+        h.job_tx.send(Job::Open(src.clone())).unwrap();
+        loop {
+            match next() {
+                Event::ImageNamedPdf { path, kind } => {
+                    assert_eq!(path, src);
+                    assert_eq!(kind, ImageKind::Jpeg);
+                    break;
+                }
+                Event::Error(e) => panic!("вместо картинки — ошибка: {e}"),
+                _ => {}
+            }
+        }
+        h.job_tx.send(Job::Convert(ConvertOp::OpenImage { src: src.clone() })).unwrap();
+        let pdf = loop {
+            match next() {
+                Event::OfficeOpened { pdf, source } => {
+                    assert_eq!(source, src);
+                    break pdf;
+                }
+                Event::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        };
+        assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
+        assert_eq!(Document::open(&pdf, None).unwrap().page_count(), 1);
+        // Исходный файл не тронут.
+        assert_eq!(std::fs::read(&src).unwrap(), jpeg);
+        let _ = std::fs::remove_file(&pdf);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Правка текста через рендер-поток: замена, новый текст, затем Ctrl+Z

@@ -17,6 +17,7 @@ use pdfsmith_pdfium::Rgba;
 use crate::convert_ui::{has_ext, ConvertDialog, ConvertMode, IMAGE_EXTS};
 use crate::default_app::DefaultApp;
 use crate::home::{self, HomeAction};
+use crate::image_sniff::ImageKind;
 use crate::office;
 use crate::print::PrintError;
 use crate::print_ui::{DocInfo, PrintDialog, PrintRequest};
@@ -460,6 +461,8 @@ pub struct ViewerApp {
     dirty: bool,
     loading_page: bool,
     error: Option<String>,
+    /// Открываемый «PDF» оказался картинкой: вместо ошибки — выбор, что с ней делать.
+    image_named_pdf: Option<ImageKind>,
     pending: Vec<Action>,
     drag: Option<Drag>,
     tool: Tool,
@@ -561,6 +564,7 @@ impl ViewerApp {
             dirty: false,
             loading_page: false,
             error: None,
+            image_named_pdf: None,
             pending: Vec::new(),
             drag: None,
             tool: Tool::Hand,
@@ -691,6 +695,7 @@ impl ViewerApp {
         self.remember_page();
         self.opening = Some(path.clone());
         self.untitled = None;
+        self.image_named_pdf = None;
         if let Some(app) = office::app_for(&path) {
             // Документ Office: сначала PDF его же программой, потом откроем (OfficeOpened).
             self.error = None;
@@ -916,7 +921,8 @@ impl ViewerApp {
                     self.searching = false;
                     self.thumb_inflight = 0;
                     // Экран ошибки — только если не открылся документ; прочее — уведомлением.
-                    if !self.opened && self.opening.is_some() {
+                    // Над экраном выбора для картинки ошибка тоже уведомлением, иначе её не видно.
+                    if !self.opened && self.opening.is_some() && self.image_named_pdf.is_none() {
                         self.error = Some(e);
                     } else {
                         self.set_status(e, true);
@@ -928,10 +934,23 @@ impl ViewerApp {
                     }
                 }
                 Event::OfficeOpened { pdf, source } => {
+                    let was_image = office::app_for(&source).is_none();
                     self.store.update(|s| s.touch_recent(&source));
                     self.open_path(pdf);
                     self.untitled = Some(source.with_extension("pdf"));
                     self.opening = Some(source);
+                    if was_image {
+                        self.set_status("Картинка открыта как PDF. Сохраните (Ctrl+S), чтобы получился настоящий PDF", false);
+                    }
+                }
+                Event::ImageNamedPdf { path, kind } => {
+                    self.progress = None;
+                    if !self.opened && self.opening.as_ref() == Some(&path) {
+                        self.error = None;
+                        self.image_named_pdf = Some(kind);
+                    } else {
+                        self.set_status(format!("Это не PDF, а картинка {}", kind.name()), true);
+                    }
                 }
             }
         }
@@ -3050,9 +3069,52 @@ impl ViewerApp {
         }
     }
 
+    /// Файл с расширением .pdf, а внутри картинка: объясняем и предлагаем выход.
+    fn image_named_pdf_state(&mut self, ui: &mut egui::Ui, kind: ImageKind, src: PathBuf, name: Option<String>) {
+        let (mut as_pdf, mut as_image, mut other) = (false, false, false);
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.28).max(20.0));
+            ui.label(egui::RichText::new(ph::IMAGE).size(42.0).color(theme::accent()));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(format!("Это не PDF, а картинка {}", kind.name())).size(18.0).strong());
+            if let Some(n) = &name {
+                ui.label(egui::RichText::new(n).color(theme::muted()));
+            }
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("У файла расширение .pdf, но внутри изображение, поэтому как PDF он не открывается. Сам файл не повреждён.")
+                    .small()
+                    .color(theme::muted()),
+            );
+            ui.label(
+                egui::RichText::new("Его можно открыть здесь как PDF и сохранить настоящим PDF, или посмотреть в программе для картинок.")
+                    .small()
+                    .color(theme::muted()),
+            );
+            ui.add_space(16.0);
+            as_pdf = ui.add(theme::primary_button(format!("{}  Открыть как PDF", ph::FILE_PDF), true).min_size(Vec2::new(240.0, 34.0))).clicked();
+            ui.add_space(6.0);
+            as_image = ui.add(egui::Button::new(format!("{}  Открыть как картинку", ph::IMAGE)).min_size(Vec2::new(240.0, 30.0))).clicked();
+            ui.add_space(6.0);
+            other = ui.add(egui::Button::new(format!("{}  Открыть другой файл…", ph::FOLDER_OPEN)).min_size(Vec2::new(240.0, 30.0))).clicked();
+        });
+        if as_pdf {
+            self.image_named_pdf = None;
+            let _ = self.handle.job_tx.send(Job::Convert(ConvertOp::OpenImage { src }));
+        } else if as_image {
+            let _ = self.handle.job_tx.send(Job::Convert(ConvertOp::ShowImage { src, kind }));
+        } else if other {
+            self.open_dialog();
+        }
+    }
+
     /// Экран, пока документ не открыт: стартовый, загрузка или ошибка.
     fn empty_state(&mut self, ui: &mut egui::Ui) {
         let name = self.opening.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string());
+        if let (Some(kind), Some(src)) = (self.image_named_pdf, self.opening.clone()) {
+            self.image_named_pdf_state(ui, kind, src, name);
+            return;
+        }
         if let Some(e) = self.error.clone() {
             let mut again = false;
             ui.vertical_centered(|ui| {

@@ -14,6 +14,7 @@ mod convert_ui;
 mod default_app;
 mod devshot;
 mod home;
+mod image_sniff;
 mod office;
 mod print;
 mod print_ui;
