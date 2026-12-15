@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-15
+
 ### Добавлено
 
 - Картинка с расширением .pdf (так бывает со сканами) больше не выдаёт
@@ -143,7 +145,8 @@
   объединение и разделение PDF.
 - Перетаскивание файлов для открытия и вставки страниц.
 
-[Unreleased]: https://github.com/denfry/pdfsmith/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/denfry/pdfsmith/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/denfry/pdfsmith/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/denfry/pdfsmith/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/denfry/pdfsmith/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/denfry/pdfsmith/compare/v0.1.3...v0.1.4
